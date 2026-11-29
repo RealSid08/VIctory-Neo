@@ -19,6 +19,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+#[cfg(windows)]
+mod native;
+
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// `D3D12_RESOURCE_DESC`, whose layout field carries `0x100 | swizzle
@@ -71,9 +74,15 @@ fn suggested(desc: &ResourceDesc) -> Swizzle {
 /// result in the description's layout field.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
-    _flags: u32,
+    flags: u32,
     out: *mut u32,
 ) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(api) = native::api() {
+        // SAFETY: forward the title's arguments to the corresponding XG export.
+        return unsafe { (api.suggest)(desc, flags, out) };
+    }
+    let _ = flags;
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
@@ -105,6 +114,11 @@ pub extern "system" fn XGCreateTextureComputer(
     desc: *const ResourceDesc,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(api) = native::api() {
+        // SAFETY: the title receives an opaque object with the native XG vtable.
+        return unsafe { (api.create)(desc, out) };
+    }
     // SAFETY: the title passes a description and room for a pointer.
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
