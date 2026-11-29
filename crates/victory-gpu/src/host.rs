@@ -4484,6 +4484,7 @@ fn read_backs(list: &HostList) {
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+        let trace = crate::copytrace::started();
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -4508,6 +4509,12 @@ fn read_backs(list: &HostList) {
                     );
                 }
                 buffer.Unmap(0, None);
+                crate::copytrace::finished(
+                    crate::copytrace::Kind::BufferReadback,
+                    1,
+                    row.saturating_mul(*rows),
+                    trace,
+                );
             }
         }
     }
@@ -8386,7 +8393,7 @@ impl HostList {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
-            let (started, copied) = match step {
+            let (started, copied, kind) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
@@ -8409,7 +8416,7 @@ impl HostList {
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
-                    (started, len)
+                    (started, len, Some(crate::copytrace::Kind::TitleBuffer))
                 }
                 &Step::Fill(dst, src, len, _) => {
                     #[cfg(feature = "diagnostics")]
@@ -8424,7 +8431,7 @@ impl HostList {
                     }
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    (started, len)
+                    (started, len, Some(crate::copytrace::Kind::UploadFill))
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
@@ -8439,7 +8446,7 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
-                    (started, p.len)
+                    (started, p.len, None)
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -8504,12 +8511,18 @@ impl HostList {
                 Step::Plane((_, len), fill) => {
                     let started = std::time::Instant::now();
                     fill();
-                    PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let elapsed = started.elapsed();
+                    PREPARING[2].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
                     PREPARING[3].fetch_add(*len as u64, Ordering::Relaxed);
+                    crate::copytrace::record(crate::copytrace::Kind::TextureUpload, 1, *len, elapsed);
                     continue;
                 }
             };
-            us += started.elapsed();
+            let elapsed = started.elapsed();
+            if let Some(kind) = kind {
+                crate::copytrace::record(kind, 1, copied, elapsed);
+            }
+            us += elapsed;
             bytes += copied as u64;
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
@@ -9166,11 +9179,13 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let elapsed = started.elapsed();
+        let us = elapsed.as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        crate::copytrace::record(crate::copytrace::Kind::ShadowCardUpload, 1, copied, elapsed);
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -9349,12 +9364,16 @@ impl Batch {
         let started = std::time::Instant::now();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
+                let trace = crate::copytrace::started();
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                crate::copytrace::finished(crate::copytrace::Kind::UploadFill, 1, len, trace);
             }
         } else {
             crate::shadow::wide_each_scoped(self.fills.len(), PART, &|lo, hi| {
                 for &(dst, src, len) in &self.fills[lo..hi] {
+                    let trace = crate::copytrace::started();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    crate::copytrace::finished(crate::copytrace::Kind::UploadFill, 1, len, trace);
                 }
             });
             self.fills.clear();
@@ -10193,6 +10212,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            crate::copytrace::line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

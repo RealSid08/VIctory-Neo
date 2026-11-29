@@ -24,6 +24,8 @@ mod mirror;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod copytrace;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

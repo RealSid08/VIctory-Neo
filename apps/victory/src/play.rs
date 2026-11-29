@@ -133,6 +133,19 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_FRAME_INTERVAL_MS", "16.667"),
 ];
 
+/// Defaults for PCs with 8 GB of VRAM and 16 GB of RAM. They are put in
+/// before the menu's saved settings and `--set`, so either can override them.
+const LOWMEM_SETTINGS: &[(&str, &str)] = &[
+    ("VICTORY_THIN", "0"),
+    ("VICTORY_JOIN_PARTS", "1"),
+    ("VICTORY_TEXTURE_DROP_MIPS", "2"),
+    ("VICTORY_FULLSCREEN", "1"),
+    ("VICTORY_PAD_KEYS", "pc"),
+    ("VICTORY_AMBIENT", "1.2"),
+    ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_SPECULAR", "1"),
+];
+
 /// Path settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
@@ -173,6 +186,9 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
+    /// Use the 8 GB VRAM / 16 GB RAM low-memory profile.
+    #[arg(long)]
+    lowmem: bool,
     /// With `--series-s`: a 2560x1440 picture in place of the console's
     /// 1920x1080 (for a 1440p monitor). The scene is the DLSS mode's share of
     /// it: performance is 1280x720, the console's own scene; without DLSS it
@@ -180,9 +196,10 @@ pub(crate) struct Play {
     #[arg(long = "s-1440")]
     s_1440: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
-    #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
-    res: String,
+    /// upscaled by the title; 4k: the stock 3840x2160 output. Without
+    /// `--lowmem`, the default is 1440.
+    #[arg(long, value_parser = RESOLUTIONS)]
+    res: Option<String>,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
@@ -313,8 +330,8 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s || o.lowmem && o.res.is_none(), |c| c == "series-s");
+    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).or(o.res.as_deref()).unwrap_or("1440");
     let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
@@ -345,6 +362,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    if o.lowmem {
+        for (k, v) in LOWMEM_SETTINGS {
+            set(k, v);
+        }
+    }
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
@@ -891,6 +913,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    if o.lowmem {
+        let switches = LOWMEM_SETTINGS.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        let overrides = LOWMEM_SETTINGS
+            .iter()
+            .filter_map(|(k, v)| match s.get(*k) {
+                Some(actual) if actual != v => Some(format!("{k}={actual}")),
+                None => Some(format!("{k}=<unset>")),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if overrides.is_empty() {
+            println!("Low-memory profile (8 GB VRAM / 16 GB RAM): {switches}");
+        } else {
+            println!("Low-memory profile (8 GB VRAM / 16 GB RAM): {switches}; overridden by saved settings or --set: {}", overrides.join(" "));
+        }
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -986,10 +1024,16 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     if o.series_s {
         args.push("--series-s".to_owned());
     }
+    if o.lowmem {
+        args.push("--lowmem".to_owned());
+    }
     if o.s_1440 {
         args.push("--s-1440".to_owned());
     }
-    args.extend(["--res".to_owned(), quoted(&o.res), "--dlss".to_owned(), quoted(&o.dlss)]);
+    if let Some(res) = &o.res {
+        args.extend(["--res".to_owned(), quoted(res)]);
+    }
+    args.extend(["--dlss".to_owned(), quoted(&o.dlss)]);
     if let Some(x) = o.framegen {
         args.extend(["--framegen".to_owned(), x.to_string()]);
     }
@@ -1021,8 +1065,9 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
+            lowmem: false,
             s_1440: false,
-            res: "1440".to_owned(),
+            res: None,
             dlss: "quality".to_owned(),
             framegen: None,
             framegen_ready: false,
@@ -1051,7 +1096,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1075,8 +1120,49 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
+    }
+
+    #[test]
+    fn lowmem_sets_its_profile_before_set_overrides() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+
+        const EXPECTED: &[(&str, &str)] = &[
+            ("VICTORY_THIN", "0"),
+            ("VICTORY_JOIN_PARTS", "1"),
+            ("VICTORY_TEXTURE_DROP_MIPS", "2"),
+            ("VICTORY_FULLSCREEN", "1"),
+            ("VICTORY_PAD_KEYS", "pc"),
+            ("VICTORY_AMBIENT", "1.2"),
+            ("VICTORY_AMBIENT_AIR", "1.5"),
+            ("VICTORY_AMBIENT_SPECULAR", "1"),
+        ];
+        assert_eq!(LOWMEM_SETTINGS, EXPECTED);
+
+        let o = Line::try_parse_from(["x", "--lowmem"]).unwrap().play;
+        let (s, series_s) = settings(&o, &[], Some(Path::new("x")));
+        assert!(series_s);
+        for (k, v) in EXPECTED {
+            assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
+        }
+        assert_eq!(s.get("VICTORY_NATIVE_1440P"), None);
+        assert_eq!(s.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert!(restart_args(&o, Path::new("game.exe")).contains(" --lowmem "));
+
+        let o = Line::try_parse_from(["x", "--lowmem", "--set", "VICTORY_THIN=1"]).unwrap().play;
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_THIN").map(String::as_str), Some("1"));
+
+        let o = Line::try_parse_from(["x", "--lowmem", "--res", "1440"]).unwrap().play;
+        let (s, series_s) = settings(&o, &[], Some(Path::new("x")));
+        assert!(!series_s);
+        assert_eq!(s.get("VICTORY_NATIVE_1440P").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -1195,7 +1281,7 @@ mod tests {
     #[test]
     fn options_and_set_are_applied() {
         let mut o = options();
-        (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
+        (o.res, o.dlss, o.framegen, o.fps) = (Some("1080to1440".to_owned()), "off".to_owned(), Some(4), 30);
         o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);

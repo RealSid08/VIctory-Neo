@@ -3044,6 +3044,13 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let trace = crate::copytrace::started();
+    let written = put_changed_inner(at, title, merged);
+    crate::copytrace::finished(crate::copytrace::Kind::BufferReadback, 1, written, trace);
+    written
+}
+
+fn put_changed_inner(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());

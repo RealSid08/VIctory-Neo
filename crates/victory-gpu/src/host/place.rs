@@ -84,6 +84,7 @@ impl Placed {
         if !free && self.from.is_none() {
             return None;
         }
+        let trace = crate::copytrace::started();
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
@@ -92,13 +93,16 @@ impl Placed {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
         if !free {
+            crate::copytrace::finished(crate::copytrace::Kind::PlacedBuffer, 1, self.len, trace);
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        let copied = (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes);
+        crate::copytrace::finished(crate::copytrace::Kind::PlacedBuffer, 1, self.len, trace);
+        copied
     }
 }
 
