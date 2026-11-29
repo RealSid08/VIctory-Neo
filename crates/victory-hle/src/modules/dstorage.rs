@@ -1034,8 +1034,9 @@ struct Request {
     /// the destination starts.
     page_offset: u64,
     destination_size: u32,
-    /// Our file object, or with `MEMORY_SOURCE` an address.
+    /// Our file object, an address, or the page list for a physical source.
     source: *const c_void,
+    /// File offset, or the byte offset in the first source page (low 16 bits).
     offset: u64,
     source_size: u32,
     /// Compressed size between two decompression stages; unused here.
@@ -1052,8 +1053,8 @@ const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+const PAGE_SOURCE: u64 = 1 << 23;
+// Bits 5-20 select an additional swizzle transform.
 
 const PAGE: usize = 64 * 1024;
 
@@ -1412,8 +1413,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         );
         hr
     };
-    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
+    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE | PAGE_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
+    }
+    if options & PAGE_SOURCE != 0 && options & MEMORY_SOURCE == 0 {
+        return Err(fail(E_INVALIDARG, "physical source requires a memory request"));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
@@ -1425,6 +1429,15 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if options & PAGE_SOURCE != 0 {
+            // Collect the input before writing: the page lists can overlap.
+            let source = read_source(request).map_err(|hr| fail(hr, "reading source pages"))?;
+            return into_destination(request, size, |out| {
+                out.copy_from_slice(&source);
+                Ok(size)
+            })
+            .map_err(|hr| fail(hr, "copying"));
+        }
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
@@ -1545,6 +1558,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let size = request.source_size as usize;
+    if request.options & PAGE_SOURCE != 0 {
+        if size == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        let offset = request.offset as u16 as usize;
+        let pages = read_list(request.source.cast(), offset, size);
+        let mut bytes = vec![0; size];
+        return super::xmem::read_physical(&pages, offset, &mut bytes)
+            .then_some(Cow::Owned(bytes))
+            .ok_or(E_INVALIDARG);
+    }
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
@@ -2459,6 +2483,45 @@ mod tests {
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE - 40), 100) };
         assert_eq!(seen, plain);
     }
+    #[test]
+    fn reads_physical_sources_across_page_boundaries() {
+        use crate::modules::xmem;
+
+        let mut pages = [0usize; 2];
+        for page in &mut pages {
+            let mut count = 1;
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut count, page), 1);
+            assert_eq!(count, 1);
+        }
+        let offset = PAGE - 40;
+        let plain = pattern(100);
+        assert!(xmem::write_physical(&pages, offset, &plain));
+        let mut result = vec![0; plain.len()];
+        let mut read = request(
+            MEMORY_SOURCE | PAGE_SOURCE,
+            result.as_mut_ptr().cast(),
+            result.len(),
+            pages.as_ptr().cast(),
+            offset as u64,
+            plain.len(),
+        );
+        assert_eq!(execute(&read), Ok(()));
+        assert_eq!(result, plain);
+
+        read.options |= PAGE_DESTINATION;
+        read.destination = pages.as_mut_ptr().cast();
+        read.page_offset = (offset + 2) as u64;
+        assert_eq!(execute(&read), Ok(()));
+        assert!(xmem::read_physical(&pages, offset + 2, &mut result));
+        assert_eq!(result, plain);
+
+        read.options = PAGE_SOURCE;
+        assert_eq!(execute(&read), Err(E_INVALIDARG));
+        for page in &pages {
+            assert_eq!(xmem::XMemFreePhysicalPages(1, page), 1);
+        }
+    }
+
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
         use crate::modules::xmem;

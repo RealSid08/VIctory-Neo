@@ -1070,6 +1070,33 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     true
 }
 
+/// Reads physical pages, including pages that have no title mapping.
+pub(crate) fn read_physical(pages: &[usize], offset: usize, data: &mut [u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let Some(runs) = runs(pages, offset, data.len()) else {
+        return false;
+    };
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for (slice, count) in &runs {
+        let len = (count * PAGE - within).min(data.len() - done);
+        let out = &mut data[done..done + len];
+        if let Some(at) = slice.section.window(slice.index, *count) {
+            // SAFETY: the section view contains this committed range, and the
+            // caller's temporary output does not alias the physical pages.
+            unsafe { std::ptr::copy_nonoverlapping((at + within) as *const u8, out.as_mut_ptr(), len) };
+        } else {
+            let Some(mut view) = View::map(slice, *count) else {
+                return false;
+            };
+            out.copy_from_slice(&view.bytes()[within..within + len]);
+        }
+        (within, done) = (0, done + len);
+    }
+    true
+}
+
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
 /// until dropped: DirectStorage decodes into it instead of a buffer it
 /// would then copy.
