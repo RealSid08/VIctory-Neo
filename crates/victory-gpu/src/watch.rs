@@ -156,6 +156,40 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.extend_from_slice(&journal().ahead);
 }
 
+/// Keep the same coverage queries as the original ranges, with increasing
+/// starts and ends. Adjacent ranges are deliberately not joined.
+fn index_ahead(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut max_end = None;
+    ranges.retain(|&(_, end)| {
+        if max_end.is_some_and(|max_end| end <= max_end) {
+            return false;
+        }
+        max_end = Some(end);
+        true
+    });
+}
+
+fn ahead_covers(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let boundary = ranges.partition_point(|&(start, _)| start <= first);
+    boundary > 0 && last <= ranges[boundary - 1].1
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_ahead_coverage_matches_individual_ranges() {
+    let original = [(9, 14), (1, 5), (4, 9), (1, 6), (10, 11), (6, 7), (9, 14)];
+    let mut indexed = original.to_vec();
+    index_ahead(&mut indexed);
+    for first in 0..16 {
+        for last in first + 1..=16 {
+            let expected = original.iter().any(|&(start, end)| start <= first && last <= end);
+            assert_eq!(ahead_covers(&indexed, first, last), expected, "{first}..{last}");
+        }
+    }
+    assert!(!ahead_covers(&[], 1, 2));
+}
+
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
@@ -508,6 +542,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
         i = k;
     }
+    index_ahead(&mut asked);
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
@@ -711,19 +746,22 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let indexed = ahead.len();
     let mut written = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if !ahead_covers(&ahead[..indexed], first, last)
+            && !ahead[indexed..].iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
             ahead.push((first, last));
         }
     }
+    index_ahead(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -811,9 +849,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -832,7 +868,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_covers(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -921,7 +957,7 @@ pub(crate) fn nothing_new_with(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    if !known && !ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_covers(ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -946,7 +982,7 @@ pub(crate) fn nothing_new_single(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    if !known && !journal().ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_covers(&journal().ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
